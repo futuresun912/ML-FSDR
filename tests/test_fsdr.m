@@ -4,6 +4,7 @@ before = rng; rngCleanup = onCleanup(@()rng(before)); %#ok<NASGU>
 prior = path; pathCleanup = onCleanup(@()path(prior)); %#ok<NASGU>
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root,fullfile(root,'func'),fullfile(root,'eval'));
+test_fsdr_fast(); test_selection();
 rng(43,'twister');
 names = {'pca','mddm','mlsi','opls','cca','mlda','hsl','lpp'};
 for shape = {[79 11],[29 57]}

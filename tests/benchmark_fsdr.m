@@ -1,13 +1,13 @@
 function [rows,decisions] = benchmark_fsdr(mode,out)
 %BENCHMARK_FSDR All eight methods on the same Enron folds.
 %   From the project root, addpath('tests') and run benchmark_fsdr('fixed')
-%   or benchmark_fsdr('cv'). A second argument writes a new fold CSV.
+%   or use 'cv', 'holdout', 'selection' or 'selection_holdout'. A second argument writes a new fold CSV.
 %   For the historical code, run 'baseline' from its own checkout with this
 %   file's directory on the path. MLDA in that checkout requires pdist and
 %   squareform. The current implementation has no such dependency.
 if nargin<1, mode = 'fixed'; end
 if nargin<2, out = ''; end
-mode = validatestring(mode,{'fixed','cv','baseline'});
+mode = validatestring(mode,{'fixed','cv','holdout','selection','selection_holdout','baseline'});
 prior = path; previous = rng;
 restorePath = onCleanup(@()path(prior)); %#ok<NASGU>
 restoreRNG = onCleanup(@()rng(previous)); %#ok<NASGU>
@@ -19,7 +19,11 @@ assert(size(data,1)==numel(id) && isequal(unique(id),(1:5)'));
 opts = struct('gamma',1,'beta',0.5,'dim',50,...
     'optw',struct('k',10,'NeighborMode','KNN','WeightMode','Cosine'));
 if strcmp(mode,'cv'), opts.threshold = 'cv'; end
+if any(strcmp(mode,{'holdout','selection_holdout'})), opts.threshold = 'holdout'; end
 names = {'pca','opls','mlsi','hsl','lpp','cca','mlda','mddm'};
+if any(strcmp(mode,{'selection','selection_holdout'}))
+    names = {'reader','reader_stable','mlsf'};
+end
 if ~isempty(out)
     if isfile(out), error('FSDR:Exists','Choose a new file.'); end
     f = fopen(out,'w'); assert(f>=0);
