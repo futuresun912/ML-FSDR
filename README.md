@@ -1,28 +1,106 @@
 # Multi-Label Feature Space Dimension Reduction
 
-This is a wrapper of a selection of Feature Space Dimension Reduction algorithms for Multi-Label Classification. Please see the usage in demo.m.
+Train eight linear feature reductions with a shared binary relevance ridge classifier in MATLAB or GNU Octave. The bundled Enron example, all eight default algorithms and the tests run without external toolboxes. The original four-argument `FSDR` call and the column-per-example label layout are preserved.
 
-[1] Principal Component Analysis (PCA) <br /> 
-Peason, K. (1901). On lines and planes of closest fit to systems of point in space. Philosophical Magazine, 2(11), 559-572.
+## Quick start
 
-[2] Locality Preserving Projections (LPP) <br /> 
+Run these commands from the project root. Use only this project's paths to avoid collisions with other MATLAB projects that define `BR` or `Evaluation`.
+
+~~~matlab
+load('data/enron.mat','data','target')
+opts = struct('alg','opls','dim',50,'gamma',1,'lambda',0.1);
+tr = 1:1300;
+te = 1301:size(data,1);
+[Yt,scores,model] = FSDR(data(tr,:),target(:,tr),data(te,:),opts);
+
+% Reuse the fitted projection, centering and ridge coefficients.
+same = FSDR_predict(model,data(te,:));
+assert(isequal(Yt,same))
+addpath('eval')
+[exact,hamming,macroF1,microF1] = Evaluation(Yt,target(:,te));
+~~~
+
+For a separate training step use `model = FSDR_fit(X,Y,opts)`. X has N rows and D columns, Y contains L binary rows and N columns, and Xt has Nt rows and D columns. Both returned arrays have shape L × Nt. Scores are linear predictions and can lie outside [0,1]. Features may be sparse. All centering, projections and decision thresholds are fitted using training examples only.
+
+Run `demo` for five-fold PCA on Enron. The supplied `demo.m` shares its name with a built-in example launcher, so Octave may print a shadowing warning. Its summary reports means and standard errors. The variable `stdResults` retains the previous standard-error convention.
+
+## Options
+
+| Field | Default | Meaning |
+|---|---|---|
+| `alg` | `'pca'` | `pca`, `lpp`, `mlsi`, `mlda`, `mddm`, `hsl`, `cca` or `opls` |
+| `dim` | 50 | Requested dimension. Values below 1 or at least D bypass reduction and train ridge BR directly. |
+| `gamma` | 1 | Nonnegative shift of the generalized eigenproblem. A positive value is recommended. |
+| `beta` | 0.5 | MLSI label weight in [0,1] |
+| `lambda` | 0.1 | Positive ridge parameter. The intercept is penalized as in the original code. |
+| `threshold` | 0.5 | Scalar, per-label vector, or `'cv'` for training-only micro-F1 tuning |
+| `optw` | KNN, k = 10, cosine | Graph options for LPP and HSL. The top-level default follows the original demo. When a custom struct omits k or WeightMode, the graph helper uses 5 or HeatKernel respectively. |
+
+**Optional calibration.** Setting `opts.threshold = 'cv'` triggers three inner folds with seed 17. Each inner fit recomputes the feature projection and ridge weights. The threshold maximizing pooled inner micro-F1 on the grid 0.50 to 0.05 by −0.025 is used after retraining on all training rows. Ties favor the higher threshold. Calibration adds training cost and can reduce exact match or Hamming accuracy. Constant training labels are always predicted at their observed value.
+
+## Numerical choices
+
+- OPLS, CCA, MDDM and MLDA use a thin SVD on a label-sized factor. CCA projects onto the centered label column space, including when the label covariance is singular. MLDA computes label cosine similarities directly and gives zero row weight to examples with no positive label.
+- Generalized problems use symmetric whitening. With zero regularization a rank-revealing solve restricts the metric to its positive subspace. Largest-magnitude eigenvalues retain the original convention, including for graph objectives. The projection contains only numerically nonzero directions, so `model.dimension` can be smaller than requested. A zero-rank projection yields an intercept-only fit.
+- Sparse designs use algebraic centering. Very wide designs use a row-space solve unless a direct label factor is cheaper. BR factors the smaller primal or dual ridge system. The implementation still needs dense covariance or row Gram storage for several objectives.
+- For ordinary KNN, the graph uses blocked exact distances, reuses dot products and retains sparse edges. As in the original implementation, cosine weighting uses Euclidean neighbors unless `bNormalized` is set. By default k+1 candidates are selected before removing self edges. For duplicate inputs set `opts.optw.strictK = true` to exclude the self index first. Neighborhood sizes are capped by available examples. k = 0 constructs a complete graph and requires quadratic storage. Negative affinities are clipped at zero to keep degrees nonnegative. Directed `bTrueKNN` is rejected. Supervised and semi-supervised graphs use the supplied `constructW` helper. For supervised KNN, choose k below the size of the smallest training group in every fold.
+- Each F1 metric counts positive labels. Empty denominators contribute zero. Hamming score is label-wise accuracy. Exact match requires all labels correct for an example.
+
+## Reproducible checks
+
+~~~matlab
+addpath('tests')
+test_fsdr()
+[fixed,predictions] = benchmark_fsdr('fixed');
+calibrated = benchmark_fsdr('cv');
+~~~
+
+The tests independently construct all eight full eigenproblems, compare ridge scores on dense and sparse inputs, exercise wide and singular systems and verify calibration, graph ties and metrics. The benchmark accepts a second argument naming a new CSV file. Its output columns are algorithm index, fold, seconds, exact match, Hamming score, Macro-F1, Micro-F1 and threshold. Prediction tensor axes are labels, examples and algorithms in the order below.
+
+### Enron results
+
+The comparison uses all 1,702 examples, 1,001 features and 53 labels, [five fixed folds](tests/enron_folds.csv), dimension 50 and the defaults above. [All fold records](tests/enron_results.csv) include separate calibration timings and scores. Reference predictions and timings come from [the original e2f43d0 revision](https://github.com/futuresun912/ML-FSDR/tree/e2f43d0b5bbcc62a067177783848a36f9d95224e). The original MLDA required toolbox routines for cosine distance and squareform, reproduced in the Octave comparison using normalized dot products and symmetric matrix indexing. No accuracy results from the cited research papers enter this comparison.
+
+The default path matched all **721,648** reference binary decisions. The table reports seconds per fold and unweighted fold means. The last two columns show the separate optional calibration run.
+
+| Method | Old s | New s | Exact | Hamming | Macro-F1 | Micro-F1 | CV macro | CV micro |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| PCA | 0.182 | 0.185 | 0.08166 | 0.95255 | 0.09313 | 0.51535 | 0.14317 | 0.59617 |
+| OPLS | 0.815 | 0.120 | 0.10988 | 0.93044 | 0.19868 | 0.47572 | 0.20028 | 0.47574 |
+| MLSI | 1.129 | 0.309 | 0.12221 | 0.95260 | 0.11211 | 0.54678 | 0.15533 | 0.59385 |
+| HSL | 1.050 | 0.540 | 0.11223 | 0.93867 | 0.11910 | 0.47043 | 0.12759 | 0.48048 |
+| LPP | 1.759 | 0.652 | 0.06228 | 0.94428 | 0.09332 | 0.44221 | 0.12637 | 0.51012 |
+| CCA | 0.566 | 0.134 | 0.10871 | 0.93106 | 0.19860 | 0.47993 | 0.19787 | 0.47987 |
+| MLDA | 0.724 | 0.167 | 0.08872 | 0.91325 | 0.16616 | 0.41168 | 0.16616 | 0.41168 |
+| MDDM | 0.165 | 0.040 | 0.10987 | 0.95317 | 0.13866 | 0.54851 | 0.20385 | 0.61024 |
+
+Across the eight methods, calibration changed mean exact match from 0.09944 to 0.09995, Hamming accuracy from 0.93950 to 0.93559, Macro-F1 from 0.13997 to 0.16508 and Micro-F1 from 0.48633 to 0.51977. These are descriptive averages over the eight algorithms on one dataset. For example, LPP trades exact match for F1, and CCA has slightly lower F1.
+
+The 40 training and prediction calls totaled 31.95 s in the baseline, 10.73 s with fixed thresholds and 65.62 s with calibration. Times exclude loading and evaluation. Measurements used GNU Octave 9.4.0 with one OpenBLAS thread on shared Linux hardware, so individual timings vary. PCA was slightly slower in this run. A second run reversed the order of the two fixed-threshold versions. With additional guards for constant inputs and degenerate projection norms, the repeat gave the same decisions and thresholds for all three configurations. Total times in that repeat were 40.53 s, 18.60 s and 38.97 s respectively. The supplied outer split IDs are shared across platforms. Inner calibration splits can differ because MATLAB and Octave use different random streams.
+
+## Algorithm references
+
+[1] Principal Component Analysis (PCA)
+Pearson, K. (1901). On lines and planes of closest fit to systems of points in space. Philosophical Magazine, 2(11), 559-572.
+
+[2] Locality Preserving Projections (LPP)
 He, X., & Niyogi, P. (2003, December). Locality preserving projections. In NIPS (Vol. 16, No. 2003).
 
-[3] Multi-label informed Latent Semantic Indexing (MLSI) <br />
-Yu, K., Yu, S., & Tresp, V. (2005, August). Multi-label informed latent semantic indexing. In Proceedings of the 28th annual international ACM SIGIR conference on Research and development in 
+[3] Multi-label informed Latent Semantic Indexing (MLSI)
+Yu, K., Yu, S., & Tresp, V. (2005, August). Multi-label informed latent semantic indexing. In Proceedings of the 28th annual international ACM SIGIR conference on Research and development in
 information retrieval (pp. 258-265). ACM.
 
-[4] Multi-label Linear Discriminant Analysis (MLDA) <br />
+[4] Multi-label Linear Discriminant Analysis (MLDA)
 Wang, H., Ding, C., & Huang, H. (2010, September). Multi-label linear discriminant analysis. In European Conference on Computer Vision (pp. 126-139). Springer Berlin Heidelberg.
 
-[5] Multilabel Dimensionality reduction via Dependence Maximization (MDDM) <br />
+[5] Multilabel Dimensionality reduction via Dependence Maximization (MDDM)
 Zhang, Y., & Zhou, Z. H. (2010). Multilabel dimensionality reduction via dependence maximization. ACM Transactions on Knowledge Discovery from Data (TKDD), 4(3), 14.
 
-[6] Hypergraph Spectral Learning (HSL) <br />
+[6] Hypergraph Spectral Learning (HSL)
 Sun, L., Ji, S., & Ye, J. (2008, August). Hypergraph spectral learning for multi-label classification. In Proceedings of the 14th ACM SIGKDD international conference on Knowledge discovery and data mining (pp. 668-676). ACM.
 
-[7] Canonical Correlation Analysis (CCA) <br />
+[7] Canonical Correlation Analysis (CCA)
 Hotelling, H. (1936). Relations between two sets of variates. Biometrika, 28(3/4), 321-377.
 
-[8] Orthonormalized Partial Least Squares (OPLS) <br />
+[8] Orthonormalized Partial Least Squares (OPLS)
 Worsley, K. J., Poline, J. B., Friston, K. J., & Evans, A. C. (1997). Characterizing the response of PET and fMRI data using multivariate linear models. NeuroImage, 6(4), 305-319.

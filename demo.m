@@ -1,38 +1,27 @@
-%% Make experiments repeatedly
-rng('default');
-
-%% Add pathes containing supporting functions
-addpath('data','func','eval');
-
-%% Load a FSDR algorithm and a dataset
-opts.alg    = 'pca';  % pca, mddm, mlsi, cca, mlda, opls, hsl, lpp
-dataset     = 'enron';
-load([dataset,'.mat']);
-
-%% Set parameters
-opts.dim    = 50;    % dimensionality of the feature subspace
-opts.gamma  = 1;
-opts.beta   = 0.5;
-optw.k      = 10;
-optw.NeighborMode = 'KNN';
-optw.WeightMode   = 'Cosine';
-opts.optw   = optw;
-
-%% Perform n-fold cross validation
-numFold = 5; 
-indices = crossvalind('Kfold',size(data,1),numFold);
+% Toolbox-free Enron demonstration, retaining the original result variables.
+% Run from the project root. Change opts.alg to use any of the eight methods.
+root = fileparts(mfilename('fullpath'));
+addpath(root,fullfile(root,'func'),fullfile(root,'eval'));
+dataset = 'enron';
+load(fullfile(root,'data',[dataset '.mat']),'data','target');
+opts = struct('alg','pca','dim',50,'gamma',1,'beta',0.5);
+opts.optw = struct('k',10,'NeighborMode','KNN','WeightMode','Cosine');
+% opts.threshold = 'cv';  % optional inner micro-F1 calibration
+numFold = 5;
+indices = dlmread(fullfile(root,'tests','enron_folds.csv'),',');
 Results = zeros(5,numFold);
-for i = 1:numFold
-    disp(['Fold ',num2str(i)]);
-    test  = (indices==i); 
-    train = ~test;  
-    tic; Pre_Labels = FSDR(data(train,:),target(:,train),data(test,:),opts);
-    Results(1,i) = toc;
+for i=1:numFold
+    test = indices==i; train = ~test;
+    timer = tic;
+    Pre_Labels = FSDR(data(train,:),target(:,train),data(test,:),opts);
+    Results(1,i) = toc(timer);
     [ExactM,HamS,MacroF1,MicroF1] = Evaluation(Pre_Labels,target(:,test));
-    Results(2:end,i) = [ExactM,HamS,MacroF1,MicroF1];
+    Results(2:end,i) = [ExactM;HamS;MacroF1;MicroF1];
 end
-meanResults = squeeze(mean(Results,2));
-stdResults  = squeeze(std(Results,0,2) / sqrt(size(Results,2)));
-
-%% Show the experimental results
-printmat([meanResults,stdResults],[dataset,'_',opts.alg],'Time ExactM HammingS MacroF1 MicroF1','Mean Std.');
+meanResults = mean(Results,2);
+stdResults = std(Results,0,2)/sqrt(numFold); % standard error as in the original
+names = {'Time (s)','ExactMatch','HammingScore','MacroF1','MicroF1'};
+fprintf('%s / %s, %d folds\n%-15s %10s %10s\n',dataset,opts.alg,numFold,'Metric','Mean','SE');
+for i=1:numel(names)
+    fprintf('%-15s %10.6f %10.6f\n',names{i},meanResults(i),stdResults(i));
+end
