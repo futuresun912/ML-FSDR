@@ -1,8 +1,10 @@
 function model = FSDR_fit(X,Y,opts)
 %FSDR_FIT Train a reusable low-dimensional projection and ridge classifier.
 %   model = FSDR_fit(X,Y,opts) expects N-by-D features and L-by-N labels.
-%   Options: alg, dim, gamma, beta, optw, lambda and threshold. A numeric
+%   Options include alg, dim, gamma, beta, optw, lambda and threshold. A numeric
 %   threshold may be scalar or one per label. 'cv' runs inner cross-validation.
+%   'holdout' tunes ridge and cutoff on one training split. For READER,
+%   opts.unlabeled can provide extra training rows without labels.
 if nargin < 3, opts = struct(); end
 validateattributes(X,{'numeric','logical'},{'2d','nonempty','finite','real'});
 validateattributes(Y,{'numeric','logical'},{'2d','nonempty','binary','real'});
@@ -10,6 +12,12 @@ if size(Y,2) ~= size(X,1)
     error('FSDR:Size','Expected one column of Y per row of X.');
 end
 o = parse_options(opts,size(Y,1));
+if ~isempty(o.unlabeled)
+    if ~any(strcmp(o.alg,{'reader','reader_stable'}))
+        error('FSDR:Unlabeled','Only READER accepts extra unlabeled training rows.');
+    end
+    validateattributes(o.unlabeled,{'numeric','logical'},{'2d','real','finite','ncols',size(X,2)});
+end
 % Make the bundled helpers available even if only the root is on the path.
 folder = fullfile(fileparts(mfilename('fullpath')),'func');
 if ~strcmp(which('BR'),fullfile(folder,'BR.m')) || ...
@@ -19,17 +27,31 @@ if ~strcmp(which('BR'),fullfile(folder,'BR.m')) || ...
     addpath(folder);
 end
 X = double(X); Y = double(Y);
+% A sparse product of two moderately populated factors may be much
+% slower than a dense Gram product. Bound conversion to 32 MiB and skip
+% objectives that do not need a sample or feature Gram matrix.
+if issparse(X) && numel(X)<=2^22 && nnz(X)>=numel(X)/20 && ...
+        o.dim>0 && o.dim<size(X,2) && ~any(strcmp(o.alg,{'mddm','reader','reader_stable','mlsf'}))
+    X = full(X);
+end
 if ischar(o.threshold)
-    o.threshold = calibrate(X,Y,o);
+    [o.threshold,o.lambda] = calibrate(X,Y,o);
 end
 model = fit_one(X,Y,o);
 end
 
-function model = fit_one(X,Y,o)
+function [model,Z] = fit_one(X,Y,o)
 [n,d] = size(X);
 reduce = o.dim > 0 && o.dim < d;
+columns = [];
 if ~reduce
     U = []; center = []; Z = X;
+elseif any(strcmp(o.alg,{'reader','reader_stable','mlsf'}))
+    order = FSDR_select(X,Y,o.alg,o.unlabeled);
+    columns = order(1:o.dim);
+    U = sparse(columns,1:o.dim,1,d,o.dim);
+    center = sparse(1,d);
+    Z = X(:,columns);
 else
     [center,U] = project(X,Y,o);
     Z = bsxfun(@minus,X*U,center*U);
@@ -37,7 +59,7 @@ end
 [~,~,W] = BR(Z,Y,zeros(0,size(Z,2)),o.lambda);
 count = full(sum(Y,2));
 model = struct('alg',o.alg,'numFeatures',d,'reduced',reduce,'center',center,...
-    'U',U,'W',W,'threshold',o.threshold,'fixed',count==0 | count==n,...
+    'U',U,'W',W,'columns',columns,'lambda',o.lambda,'threshold',o.threshold,'fixed',count==0 | count==n,...
     'value',double(count==n),'dimension',size(Z,2));
 end
 
@@ -46,14 +68,15 @@ if ~isstruct(opts) || ~isscalar(opts)
     error('FSDR:Options','opts must be a scalar struct.');
 end
 o = struct('alg','pca','dim',50,'gamma',1,'beta',0.5,...
-    'optw',struct('k',10,'WeightMode','Cosine'),'lambda',0.1,'threshold',0.5);
+    'optw',struct('k',10,'WeightMode','Cosine'),'lambda',0.1,'threshold',0.5,'unlabeled',[]);
 names = fieldnames(opts);
 for i=1:numel(names)
     key = names{i};
     if ~isfield(o,key), error('FSDR:Options','Unknown option %s.',key); end
     o.(key) = opts.(key);
 end
-o.alg = validatestring(o.alg,{'pca','mddm','mlsi','cca','mlda','opls','hsl','lpp'});
+o.alg = validatestring(o.alg,{'pca','mddm','mlsi','cca','mlda','opls','hsl','lpp',...
+    'reader','reader_stable','mlsf'});
 validateattributes(o.dim,{'numeric'},{'scalar','integer','finite','real'});
 validateattributes(o.gamma,{'numeric'},{'scalar','nonnegative','real','finite'});
 validateattributes(o.beta,{'numeric'},{'scalar','>=',0,'<=',1,'real','finite'});
@@ -65,7 +88,7 @@ if ~isstruct(o.optw) || ~isscalar(o.optw)
     error('FSDR:Options','optw must be a scalar struct.');
 end
 if ischar(o.threshold) || isstring(o.threshold)
-    o.threshold = validatestring(o.threshold,{'cv'});
+    o.threshold = validatestring(o.threshold,{'cv','holdout'});
 else
     validateattributes(o.threshold,{'numeric'},{'vector','finite','real','nonempty'});
     if ~isscalar(o.threshold) && numel(o.threshold)~=L
@@ -75,8 +98,8 @@ else
 end
 end
 
-function threshold = calibrate(X,Y,o)
-% One global micro-F1 threshold. Refit the projection as well as BR on
+function [threshold,lambda] = calibrate(X,Y,o)
+% Refit the projection and classifier, including feature selection, on
 % every inner training partition, including for supervised projections.
 n = size(X,1);
 if n < 3, error('FSDR:Calibration','Need at least three training rows.'); end
@@ -84,6 +107,8 @@ saved = rng; cleanup = onCleanup(@()rng(saved)); %#ok<NASGU>
 rng(17,'twister');
 id = zeros(1,n); id(randperm(n)) = mod(0:n-1,3)+1;
 grid = 0.5:-0.025:0.05;
+quick = strcmp(o.threshold,'holdout');
+lambda = o.lambda;
 stats = zeros(2,numel(grid)); o.threshold = 0.5;
 for j=1:3
     te = id==j; tr = ~te;
@@ -95,17 +120,60 @@ for j=1:3
         end
         inner.optw.semiSplit = o.optw.semiSplit(tr);
     end
-    m = fit_one(X(tr,:),Y(:,tr),inner);
-    [h,s] = FSDR_predict(m,X(te,:));
-    y = Y(:,te);
-    for k=1:numel(grid)
-        a = s>=grid(k);
-        a(m.fixed,:) = h(m.fixed,:);
-        stats(:,k) = stats(:,k)+[nnz(a & y); nnz(a)];
+    [m,Z] = fit_one(X(tr,:),Y(:,tr),inner);
+    if quick
+        % Reuse one honest inner projection for every ridge candidate.
+        % Neither the ranking nor the scale uses validation rows.
+        energy = full(sum(Z(:).^2))/max(1,size(Z,2));
+        candidates = [o.lambda energy*[.01 .1 1 10]];
+        best = -1;
+        labels = logical(full(Y(:,te)));
+        target = sum(labels,2);
+        for c=1:numel(candidates)
+            penalty = candidates(c);
+            if penalty<=0 || ~isfinite(penalty), continue; end
+            if c>1
+                [~,~,m.W] = BR(Z,Y(:,tr),zeros(0,size(Z,2)),penalty);
+            end
+            [h,s] = FSDR_predict(m,X(te,:));
+            s(m.fixed,:) = h(m.fixed,:);
+            % Weight the four reported metrics equally. First best wins,
+            % preferring the supplied penalty, then the larger threshold.
+            for cut=grid
+                p = s>=cut;
+                tp = sum(p & labels,2);
+                total = target+sum(p,2);
+                wrong = p~=labels;
+                score = mean(~any(wrong,1)) + 1 - nnz(wrong)/numel(labels) + ...
+                    mean(2*tp./max(1,total)) + 2*sum(tp)/max(1,sum(total));
+                if score>best
+                    best = score; threshold = cut; lambda = penalty;
+                end
+            end
+        end
+        return
     end
+    stats = stats+bins(m,X(te,:),Y(:,te),grid);
 end
+stats = cumsum(stats,2);
 [~,i] = max(2*stats(1,:)./max(1,stats(2,:)+nnz(Y)));
 threshold = grid(i);
+end
+
+function counts = bins(m,T,Y,grid)
+[h,s] = FSDR_predict(m,T);
+% One histogram per class avoids materializing a logical matrix
+% for every cutoff. histc includes equality in the higher bin.
+s(m.fixed,:) = h(m.fixed,:);
+positive = logical(full(Y));
+edges = [fliplr(grid) Inf];
+totals = histc(s(:),edges); %#ok<HISTC>
+hits = zeros(size(edges));
+if any(positive(:))
+    hits = histc(s(positive),edges); %#ok<HISTC>
+end
+counts = [reshape(hits(end-1:-1:1),1,[]); ...
+    reshape(totals(end-1:-1:1),1,[])];
 end
 
 function [center,U] = project(X,Y,o)
@@ -214,12 +282,19 @@ switch o.alg
         else
             G = scatter_matrix(H,mu,deg);
         end
-        A = scatter_matrix(H,mu,W);
         [L,Tw] = whiten(G,o.gamma);
-        if isempty(L)
-            V = Tw*leading(Tw'*A*Tw,k);
+        if ~isempty(L) && isempty(mu) && n<=2*r
+            % For a short dense design, whiten H' once instead of
+            % solving against both sides of the r-by-r scatter matrix.
+            Q = L\H';
+            V = L'\leading((Q*W)*Q',k);
         else
-            V = L'\leading((L\A)/L',k);
+            A = scatter_matrix(H,mu,W);
+            if isempty(L)
+                V = Tw*leading(Tw'*A*Tw,k);
+            else
+                V = L'\leading(L\(L\A)',k);
+            end
         end
 end
 if wide
@@ -249,6 +324,17 @@ function G = scatter_matrix(X,mu,W)
 n = size(X,1);
 if isempty(W)
     WX = X; mass = n;
+elseif isvector(W) && isempty(mu)
+    % X is centered already. Symmetric scaling gives a single Gram
+    % product and avoids a sparse diagonal multiply on dense designs.
+    Q = bsxfun(@times,X,sqrt(W));
+    G = Q'*Q;
+    return
+elseif isempty(mu)
+    % Sparse W stores columns contiguously. Accumulate each output
+    % column from the corresponding neighbors before multiplying by X.
+    G = (X'*W)*X;
+    return
 elseif isvector(W)
     WX = spdiags(W,0,n,n)*X; mass = sum(W);
 else

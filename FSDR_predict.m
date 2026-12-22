@@ -6,7 +6,9 @@ if size(Xt,2) ~= model.numFeatures
     error('FSDR:Features','Test and training feature counts must match.');
 end
 Xt = double(Xt);
-if model.reduced
+if isfield(model,'columns') && ~isempty(model.columns)
+    Xt = Xt(:,model.columns);
+elseif model.reduced
     Xt = bsxfun(@minus,Xt*model.U,model.center*model.U);
 end
 Conf = bsxfun(@plus,model.W(:,2:end)*Xt',model.W(:,1));

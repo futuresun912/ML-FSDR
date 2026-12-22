@@ -1,6 +1,6 @@
 # Multi-Label Feature Space Dimension Reduction
 
-Train eight linear feature reductions with a shared binary relevance ridge classifier in MATLAB or GNU Octave. The bundled Enron example, all eight default algorithms and the tests run without external toolboxes. The original four-argument `FSDR` call and the column-per-example label layout are preserved.
+Train eight linear projections or select original columns using READER and MLSF with a shared binary relevance ridge classifier in MATLAB or GNU Octave. The bundled Enron example, all eight projection algorithms and the tests run without external toolboxes. The original four-argument `FSDR` call and the column-per-example label layout are preserved.
 
 ## Quick start
 
@@ -24,25 +24,52 @@ For a separate training step use `model = FSDR_fit(X,Y,opts)`. X has N rows and 
 
 Run `demo` for five-fold PCA on Enron. The supplied `demo.m` shares its name with a built-in example launcher, so Octave may print a shadowing warning. Its summary reports means and standard errors. The variable `stdResults` retains the previous standard-error convention.
 
+## Select original columns
+
+~~~matlab
+load('data/enron.mat','data','target')
+X = data(1:1200,:);
+Y = double(target(:,1:1200)>0);
+U = data(1201:1300,:);           % optional unlabeled training rows
+T = data(1301:end,:);            % held out
+order = FSDR_select(X,Y,'reader_stable',U);
+opts = struct('alg','reader_stable','dim',50,'unlabeled',U,'threshold','holdout');
+[H,S,m] = FSDR(X,Y,T,opts);
+assert(isequal(m.columns,order(1:50)))
+[ranked,groups] = FSDR_select(X,Y,'mlsf');
+disp(nnz(groups.coefficients))
+~~~
+
+[FSDR_select](FSDR_select.m) returns all D column indices. Reuse one order across budgets within the **same training fold**. The classifier receives only the first `dim` columns when 0 < dim < D. `model.columns` records these indices and `model.U` is a sparse selection matrix. Passing held-out rows as unlabeled training data would change the protocol.
+
+- `reader` uses the READER Algorithm 2 ridge initialization with two updates and seed 2017. `reader_stable` combines two ridge scales with dispersion ranks and shares the graph computation. Comparable feature units matter for the dispersion term.
+- `mlsf` runs MLSF grouping and Lasso with one group per ten labels, rounded up. The global ranking by coefficient row norm is an adaptation for a common column budget. Zero scores can fill the budget. The group assignments and the original sparse coefficients are returned separately. Use [MLC_Matlab](https://github.com/futuresun912/MLC_Matlab) for full group-specific prediction.
+
+The bundled MATLAB routines use [READER 3e5be64](https://github.com/futuresun912/READER/tree/3e5be64f8da5b03a658b6249e83c44c233819feb) and [MLSF 5f360d0](https://github.com/futuresun912/MLSF/tree/5f360d03d634f8e65d69be00be1d998a7fb346f8). READER's path setup was removed to isolate these functions in `private/`. No external checkout is needed. See the BibTeX entries below.
+
 ## Options
 
 | Field | Default | Meaning |
 |---|---|---|
-| `alg` | `'pca'` | `pca`, `lpp`, `mlsi`, `mlda`, `mddm`, `hsl`, `cca` or `opls` |
+| `alg` | `'pca'` | `pca`, `lpp`, `mlsi`, `mlda`, `mddm`, `hsl`, `cca`, `opls`, `reader`, `reader_stable` or `mlsf` |
 | `dim` | 50 | Requested dimension. Values below 1 or at least D bypass reduction and train ridge BR directly. |
 | `gamma` | 1 | Nonnegative shift of the generalized eigenproblem. A positive value is recommended. |
 | `beta` | 0.5 | MLSI label weight in [0,1] |
 | `lambda` | 0.1 | Positive ridge parameter. The intercept is penalized as in the original code. |
-| `threshold` | 0.5 | Scalar, per-label vector, or `'cv'` for training-only micro-F1 tuning |
+| `threshold` | 0.5 | Scalar, per-label vector, or `'cv'` / `'holdout'` for training-only tuning |
+| `unlabeled` | `[]` | Optional extra training rows of width D for READER only |
 | `optw` | KNN, k = 10, cosine | Graph options for LPP and HSL. The top-level default follows the original demo. When a custom struct omits k or WeightMode, the graph helper uses 5 or HeatKernel respectively. |
 
 **Optional calibration.** Setting `opts.threshold = 'cv'` triggers three inner folds with seed 17. Each inner fit recomputes the feature projection and ridge weights. The threshold maximizing pooled inner micro-F1 on the grid 0.50 to 0.05 by −0.025 is used after retraining on all training rows. Ties favor the higher threshold. Calibration adds training cost and can reduce exact match or Hamming accuracy. Constant training labels are always predicted at their observed value.
+
+**Joint holdout tuning.** Set `opts.threshold='holdout'` to reserve the first of the same three inner folds. The inner projection or column ranking is fitted once, without the reserved rows. Compare the supplied ridge penalty with 0.01, 0.1, 1 and 10 times the mean squared column norm of the training representation, omitting nonpositive or nonfinite candidates. Each candidate uses the same threshold grid as CV. Maximize the equally weighted mean of exact match, Hamming score, Macro-F1 and Micro-F1. Ties favor the earlier penalty and then the larger cutoff. Refit on all training rows. The model exposes `lambda` and `threshold`. Numeric thresholds and `'cv'` keep the supplied penalty.
 
 ## Numerical choices
 
 - OPLS, CCA, MDDM and MLDA use a thin SVD on a label-sized factor. CCA projects onto the centered label column space, including when the label covariance is singular. MLDA computes label cosine similarities directly and gives zero row weight to examples with no positive label.
 - Generalized problems use symmetric whitening. With zero regularization a rank-revealing solve restricts the metric to its positive subspace. Largest-magnitude eigenvalues retain the original convention, including for graph objectives. The projection contains only numerically nonzero directions, so `model.dimension` can be smaller than requested. A zero-rank projection yields an intercept-only fit.
-- Sparse designs use algebraic centering. Very wide designs use a row-space solve unless a direct label factor is cheaper. BR factors the smaller primal or dual ridge system. The implementation still needs dense covariance or row Gram storage for several objectives.
+- Duplicate binary neighborhood queries can share a distance search. Candidate rows stay in their original order. Short, dense graphs use a whitened data matrix to avoid a second large solve.
+- Sparse Gram objectives can use a dense training copy at 5% density or above if the copy fits in 32 MiB. Other sparse designs use algebraic centering. Very wide designs use a row-space solve unless a direct label factor is cheaper. BR factors the smaller primal or dual ridge system. The implementation still needs dense covariance or row Gram storage for several objectives.
 - For ordinary KNN, the graph uses blocked exact distances, reuses dot products and retains sparse edges. As in the original implementation, cosine weighting uses Euclidean neighbors unless `bNormalized` is set. By default k+1 candidates are selected before removing self edges. For duplicate inputs set `opts.optw.strictK = true` to exclude the self index first. Neighborhood sizes are capped by available examples. k = 0 constructs a complete graph and requires quadratic storage. Negative affinities are clipped at zero to keep degrees nonnegative. Directed `bTrueKNN` is rejected. Supervised and semi-supervised graphs use the supplied `constructW` helper. For supervised KNN, choose k below the size of the smallest training group in every fold.
 - Each F1 metric counts positive labels. Empty denominators contribute zero. Hamming score is label-wise accuracy. Exact match requires all labels correct for an example.
 
@@ -57,7 +84,22 @@ calibrated = benchmark_fsdr('cv');
 
 The tests independently construct all eight full eigenproblems, compare ridge scores on dense and sparse inputs, exercise wide and singular systems and verify calibration, graph ties and metrics. The benchmark accepts a second argument naming a new CSV file. Its output columns are algorithm index, fold, seconds, exact match, Hamming score, Macro-F1, Micro-F1 and threshold. Prediction tensor axes are labels, examples and algorithms in the order below.
 
-### Enron results
+### Current Enron results
+
+Run `benchmark_fsdr(mode)` for any of the five modes in [feature_results.csv](tests/feature_results.csv). Each mode uses all five fixed folds, dimension 50, and a fresh training fit. The first three rows average the same eight projections. The final three show individual selectors with `selection_holdout`. Use `selection` for the fixed-threshold selector controls.
+
+| Method | Exact match | Hamming score | Macro-F1 | Micro-F1 |
+|---|---:|---:|---:|---:|
+| fixed | 0.09944 | 0.93950 | 0.13997 | 0.48633 |
+| cv | 0.09995 | 0.93559 | 0.16508 | 0.51977 |
+| holdout | 0.10517 | 0.94030 | 0.15373 | 0.53776 |
+| reader + holdout | 0.05052 | 0.93995 | 0.12365 | 0.54391 |
+| reader_stable + holdout | 0.11513 | 0.94969 | 0.12513 | 0.58730 |
+| mlsf + holdout | 0.00470 | 0.92877 | 0.08634 | 0.49485 |
+
+The joint holdout setting improved three means over CV, while CV retained the higher Macro-F1. On GNU Octave 9.4.0 the fixed and CV modes reproduced all 1,443,296 binary decisions from [the preceding release](https://github.com/futuresun912/ML-FSDR/tree/5191d8981a16c96134984b68b4facf74ff8cbb27). Two additional timed passes over all 40 projection fits alternated the order. Holdout took 19.79 and 18.92 seconds versus 33.24 and 34.81 for CV. These time comparisons include the change of objective and the reduction in inner fits. They are separate from the shared-load CSV timings. These selector experiments use no extra unlabeled examples. They measure common-budget ridge prediction, not the original papers' protocols.
+
+### Historical Enron results
 
 The comparison uses all 1,702 examples, 1,001 features and 53 labels, [five fixed folds](tests/enron_folds.csv), dimension 50 and the defaults above. [All fold records](tests/enron_results.csv) include separate calibration timings and scores. Reference predictions and timings come from [the original e2f43d0 revision](https://github.com/futuresun912/ML-FSDR/tree/e2f43d0b5bbcc62a067177783848a36f9d95224e). The original MLDA required toolbox routines for cosine distance and squareform, reproduced in the Octave comparison using normalized dot products and symmetric matrix indexing. No accuracy results from the cited research papers enter this comparison.
 
@@ -76,7 +118,7 @@ The default path matched all **721,648** reference binary decisions. The table r
 
 Across the eight methods, calibration changed mean exact match from 0.09944 to 0.09995, Hamming accuracy from 0.93950 to 0.93559, Macro-F1 from 0.13997 to 0.16508 and Micro-F1 from 0.48633 to 0.51977. These are descriptive averages over the eight algorithms on one dataset. For example, LPP trades exact match for F1, and CCA has slightly lower F1.
 
-The 40 training and prediction calls totaled 31.95 s in the baseline, 10.73 s with fixed thresholds and 65.62 s with calibration. Times exclude loading and evaluation. Measurements used GNU Octave 9.4.0 with one OpenBLAS thread on shared Linux hardware, so individual timings vary. PCA was slightly slower in this run. A second run reversed the order of the two fixed-threshold versions. With additional guards for constant inputs and degenerate projection norms, the repeat gave the same decisions and thresholds for all three configurations. Total times in that repeat were 40.53 s, 18.60 s and 38.97 s respectively. The supplied outer split IDs are shared across platforms. Inner calibration splits can differ because MATLAB and Octave use different random streams.
+In the previous release the 40 training and prediction calls totaled 31.95 s in the baseline, 10.73 s with fixed thresholds and 65.62 s with calibration. Times exclude loading and evaluation. Measurements used GNU Octave 9.4.0 with one OpenBLAS thread on shared Linux hardware, so individual timings vary. PCA was slightly slower in this run. A second run reversed the order of the two fixed-threshold versions. With additional guards for constant inputs and degenerate projection norms, the repeat gave the same decisions and thresholds for all three configurations. Total times in that repeat were 40.53 s, 18.60 s and 38.97 s respectively. The supplied outer split IDs are shared across platforms. Inner calibration splits can differ because MATLAB and Octave use different random streams.
 
 ## Algorithm references
 
@@ -104,3 +146,33 @@ Hotelling, H. (1936). Relations between two sets of variates. Biometrika, 28(3/4
 
 [8] Orthonormalized Partial Least Squares (OPLS)
 Worsley, K. J., Poline, J. B., Friston, K. J., & Evans, A. C. (1997). Characterizing the response of PET and fMRI data using multivariate linear models. NeuroImage, 6(4), 305-319.
+
+## Citing these methods
+
+Please cite the corresponding papers when using a method.
+
+~~~bibtex
+@article{sun2017reader,
+  author  = {Sun, Lu and Kudo, Mineichi and Kimura, Keigo},
+  title   = {{READER}: Robust Semi-Supervised Multi-Label Dimension Reduction},
+  journal = {IEICE Transactions on Information and Systems},
+  year    = {2017},
+  volume  = {E100-D},
+  number  = {10},
+  pages   = {2597--2604},
+  doi     = {10.1587/transinf.2017EDP7184},
+  url     = {https://doi.org/10.1587/transinf.2017EDP7184}
+}
+
+@inproceedings{sun2016mlsf,
+  author    = {Sun, Lu and Kudo, Mineichi and Kimura, Keigo},
+  title     = {Multi-Label Classification with Meta-Label-Specific Features},
+  booktitle = {2016 23rd International Conference on Pattern Recognition ({ICPR})},
+  year      = {2016},
+  pages     = {1612--1617},
+  publisher = {IEEE},
+  address   = {Cancun, Mexico},
+  doi       = {10.1109/ICPR.2016.7899867},
+  url       = {https://doi.org/10.1109/ICPR.2016.7899867}
+}
+~~~
