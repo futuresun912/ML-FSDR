@@ -24,7 +24,7 @@ if strcmp(weight,'HeatKernel')
     if ~isfield(o,'t')
         % Deterministic sample and bounded work arrays. No randsample.
         m = min(n,3000); F = X(round(linspace(1,n,m)),:);
-        sq = full(sum(F.^2,2));
+        sq = full(sum(F.*F,2));
         total = 0;
         for start=1:128:m
             ix = start:min(start+127,m);
@@ -57,43 +57,58 @@ n = size(X,1);
 if o.strictK, k = min(n-1,o.k); else, k = min(n,o.k+1); end
 if o.k==0, k = n; end
 cosine = strcmp(weight,'Cosine');
-sq = full(sum(X.^2,2));
+sq = full(sum(X.*X,2));
 norms = sqrt(max(1e-14,sq));
-idx = zeros(n,k); value = ones(n,k);
-% Each dense distance or similarity block contains at most 2^20 entries
-% unless a single row is larger. Only the selected edges survive the block.
+% Repeated binary label vectors are common in HSL. Reuse only the query.
+% All n candidates remain in training order so distance ties resolve exactly
+% as before. strictK needs a distinct excluded index for every query.
+query = (1:n)';
+map = [];
+if ~o.strictK && n>=128 && k<n && size(X,2)<=128 && ...
+        numel(X)<=2^21 && nnz(X)==nnz(X==1)
+    [~,query,map] = unique(full(X),'rows');
+end
+nq = numel(query);
+idx = zeros(nq,k); value = ones(nq,k);
+% Keep distances for one query contiguous. Each work block has at most
+% 2^20 entries unless even a single row has more candidate neighbors.
 block = max(1,floor(2^20/n));
-for first=1:block:n
-    ix = (first:min(n,first+block-1))';
+for first=1:block:nq
+    rows = first:min(nq,first+block-1);
+    ix = query(rows);
     m = numel(ix);
-    S = full(X(ix,:)*X');
+    S = full(X*X(ix,:)');
     if cosine && o.bNormalized
         D = -S;
     else
-        D = max(0,bsxfun(@plus,sq(ix),sq')-2*S);
+        D = max(0,bsxfun(@plus,sq,sq(ix)')-2*S);
     end
-    if o.strictK && o.k>0, D((1:m)'+(ix-1)*m) = Inf; end
+    offsets = (0:m-1)*n;
+    if o.strictK && o.k>0, D(ix'+offsets) = Inf; end
     if k > 24
-        [dist,j] = sort(D,2,'ascend');
-        j = j(:,1:k); dist = dist(:,1:k);
+        [dist,j] = sort(D,1,'ascend');
+        j = j(1:k,:); dist = dist(1:k,:);
     else
-        j = zeros(m,k); dist = j;
+        j = zeros(k,m); dist = j;
         for t=1:k
-            [dist(:,t),j(:,t)] = min(D,[],2);
-            D((1:m)'+(j(:,t)-1)*m) = Inf;
+            [dist(t,:),j(t,:)] = min(D,[],1);
+            D(j(t,:)+offsets) = Inf;
         end
     end
-    idx(ix,:) = j;
+    idx(rows,:) = j';
     if cosine
-        pos = bsxfun(@plus,(1:m)',(j-1)*m);
-        a = reshape(S(pos),m,k);
+        pos = bsxfun(@plus,j,offsets);
+        a = reshape(S(pos),k,m);
         if ~o.bNormalized
-            a = a./bsxfun(@times,norms(ix),reshape(norms(j),m,k));
+            a = a./bsxfun(@times,reshape(norms(j),k,m),norms(ix)');
         end
-        value(ix,:) = a;
+        value(rows,:) = a';
     elseif strcmp(weight,'HeatKernel')
-        value(ix,:) = exp(-dist/(2*o.t^2));
+        value(rows,:) = exp(-dist'/(2*o.t^2));
     end
+end
+if ~isempty(map)
+    idx = idx(map,:); value = value(map,:);
 end
 W = sparse(repmat((1:n)',k,1),idx(:),value(:),n,n);
 W = W-spdiags(diag(W),0,n,n);
