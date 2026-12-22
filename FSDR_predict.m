@@ -1,6 +1,7 @@
-function [Yt,Conf] = FSDR_predict(model,Xt)
+function [Yt,Conf,Z] = FSDR_predict(model,Xt)
 %FSDR_PREDICT Apply a trained model to Nt rows without refitting.
-%   Decisions and unbounded linear scores are both L-by-Nt.
+%   Decisions and unbounded linear scores are both L-by-Nt. The optional
+%   third output is the Nt-by-dimension design before adding the bias.
 validateattributes(Xt,{'numeric','logical'},{'2d','real','finite'});
 if size(Xt,2) ~= model.numFeatures
     error('FSDR:Features','Test and training feature counts must match.');
@@ -11,7 +12,8 @@ if isfield(model,'columns') && ~isempty(model.columns)
 elseif model.reduced
     Xt = bsxfun(@minus,Xt*model.U,model.center*model.U);
 end
-Conf = bsxfun(@plus,model.W(:,2:end)*Xt',model.W(:,1));
+Z = Xt;
+Conf = bsxfun(@plus,model.W(:,2:end)*Z',model.W(:,1));
 Yt = double(bsxfun(@ge,Conf,model.threshold));
 % An unobserved class cannot be learned by changing the score cutoff.
 if any(model.fixed)

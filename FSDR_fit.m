@@ -3,8 +3,10 @@ function model = FSDR_fit(X,Y,opts)
 %   model = FSDR_fit(X,Y,opts) expects N-by-D features and L-by-N labels.
 %   Options include alg, dim, gamma, beta, optw, lambda and threshold. A numeric
 %   threshold may be scalar or one per label. 'cv' runs inner cross-validation.
-%   'holdout' tunes ridge and cutoff on one training split. For READER,
-%   opts.unlabeled can provide extra training rows without labels.
+%   'holdout' tunes ridge and cutoff on one training split. 'balanced'
+%   also considers shrunk, label-specific cutoffs on that same split.
+%   'jointcv' chooses a shared cutoff and penalty scale using three folds.
+%   For READER, opts.unlabeled can provide extra training rows without labels.
 if nargin < 3, opts = struct(); end
 validateattributes(X,{'numeric','logical'},{'2d','nonempty','finite','real'});
 validateattributes(Y,{'numeric','logical'},{'2d','nonempty','binary','real'});
@@ -25,6 +27,9 @@ if ~strcmp(which('BR'),fullfile(folder,'BR.m')) || ...
     original = path;
     cleanup = onCleanup(@()path(original)); %#ok<NASGU>
     addpath(folder);
+    if ~strcmp(which('BR'),fullfile(folder,'BR.m'))
+        error('FSDR:Path','Another BR.m takes precedence. Run from the ML-FSDR root.');
+    end
 end
 X = double(X); Y = double(Y);
 % A sparse product of two moderately populated factors may be much
@@ -88,7 +93,7 @@ if ~isstruct(o.optw) || ~isscalar(o.optw)
     error('FSDR:Options','optw must be a scalar struct.');
 end
 if ischar(o.threshold) || isstring(o.threshold)
-    o.threshold = validatestring(o.threshold,{'cv','holdout'});
+    o.threshold = validatestring(o.threshold,{'cv','holdout','balanced','jointcv'});
 else
     validateattributes(o.threshold,{'numeric'},{'vector','finite','real','nonempty'});
     if ~isscalar(o.threshold) && numel(o.threshold)~=L
@@ -107,7 +112,13 @@ saved = rng; cleanup = onCleanup(@()rng(saved)); %#ok<NASGU>
 rng(17,'twister');
 id = zeros(1,n); id(randperm(n)) = mod(0:n-1,3)+1;
 grid = 0.5:-0.025:0.05;
-quick = strcmp(o.threshold,'holdout');
+balanced = strcmp(o.threshold,'balanced');
+joint = strcmp(o.threshold,'jointcv');
+tune = joint || balanced || strcmp(o.threshold,'holdout');
+if joint
+    utility = zeros(numel(grid),5);
+    penalties = zeros(3,5);
+end
 lambda = o.lambda;
 stats = zeros(2,numel(grid)); o.threshold = 0.5;
 for j=1:3
@@ -121,7 +132,7 @@ for j=1:3
         inner.optw.semiSplit = o.optw.semiSplit(tr);
     end
     [m,Z] = fit_one(X(tr,:),Y(:,tr),inner);
-    if quick
+    if tune
         % Reuse one honest inner projection for every ridge candidate.
         % Neither the ranking nor the scale uses validation rows.
         energy = full(sum(Z(:).^2))/max(1,size(Z,2));
@@ -129,35 +140,103 @@ for j=1:3
         best = -1;
         labels = logical(full(Y(:,te)));
         target = sum(labels,2);
+        [h,s,T] = FSDR_predict(m,X(te,:));
+        if joint, penalties(j,:) = candidates; end
         for c=1:numel(candidates)
             penalty = candidates(c);
             if penalty<=0 || ~isfinite(penalty), continue; end
             if c>1
-                [~,~,m.W] = BR(Z,Y(:,tr),zeros(0,size(Z,2)),penalty);
+                % Validation features are unchanged when only ridge varies.
+                [~,s] = BR(Z,Y(:,tr),T,penalty);
             end
-            [h,s] = FSDR_predict(m,X(te,:));
             s(m.fixed,:) = h(m.fixed,:);
-            % Weight the four reported metrics equally. First best wins,
-            % preferring the supplied penalty, then the larger threshold.
-            for cut=grid
-                p = s>=cut;
-                tp = sum(p & labels,2);
-                total = target+sum(p,2);
-                wrong = p~=labels;
-                score = mean(~any(wrong,1)) + 1 - nnz(wrong)/numel(labels) + ...
-                    mean(2*tp./max(1,total)) + 2*sum(tp)/max(1,sum(total));
-                if score>best
-                    best = score; threshold = cut; lambda = penalty;
+            top = -1;
+            for i=1:numel(grid)
+                cut = grid(i);
+                score = quality(s>=cut,labels,target);
+                if joint
+                    utility(i,c) = utility(i,c)+score;
+                    continue
+                end
+                if score>top
+                    top = score; base = cut;
                 end
             end
+            if joint, continue; end
+            if balanced
+                [base,top] = label_cutoffs(s,labels,target,grid,base,top,m.fixed);
+            end
+            if top>best
+                best = top; threshold = base; lambda = penalty;
+            end
         end
+        if joint, continue; end
         return
     end
     stats = stats+bins(m,X(te,:),Y(:,te),grid);
 end
+if joint
+    % Aggregate by relative scale across independently fitted projections.
+    % Each validation fold contributes once. Grid order breaks ties.
+    utility(:,any(~isfinite(penalties) | penalties<=0,1)) = -Inf;
+    [~,idx] = max(utility(:));
+    [row,c] = ind2sub(size(utility),idx);
+    threshold = grid(row);
+    if c>1, lambda = mean(penalties(:,c)); end
+    return
+end
 stats = cumsum(stats,2);
 [~,i] = max(2*stats(1,:)./max(1,stats(2,:)+nnz(Y)));
 threshold = grid(i);
+end
+
+function score = quality(p,labels,target)
+% Sum of the four validation metrics. Strict comparisons preserve ties.
+tp = sum(p & labels,2);
+total = target+sum(p,2);
+wrong = p~=labels;
+score = mean(~any(wrong,1)) + 1 - nnz(wrong)/numel(labels) + ...
+    mean(2*tp./max(1,total)) + 2*sum(tp)/max(1,sum(total));
+end
+
+function [cuts,best] = label_cutoffs(s,labels,target,grid,base,best,fixed)
+% Score changing one label at a time, holding all others at the common
+% cutoff. An example can match exactly only if all other labels match.
+[L,n] = size(labels);
+p = s>=base;
+wrong = p~=labels;
+eligible = bsxfun(@eq,sum(wrong,1),wrong);
+tp = sum(p & labels,2);
+total = target+sum(p,2);
+otherTP = sum(tp)-tp;
+otherTotal = sum(total)-total;
+peak = -inf(L,1);
+proposal = zeros(L,1);
+for cut=grid
+    p = s>=cut;
+    tp = sum(p & labels,2);
+    total = target+sum(p,2);
+    correct = p==labels;
+    % Multiply by L and omit terms independent of this label's cutoff.
+    local = 2*tp./max(1,total) + mean(correct,2) + ...
+        L*(mean(correct & eligible,2)+2*(otherTP+tp)./max(1,otherTotal+total));
+    update = local>peak;
+    proposal(update) = cut;
+    peak(update) = local(update);
+end
+% Shrink by minority support with five pseudo-observations at the global
+% cutoff. Recheck the full set of simultaneous changes against the baseline.
+support = min(target,n-target);
+shift = (support./(support+5)).*(proposal-base);
+shift(fixed) = 0;
+cuts = repmat(base,L,1);
+for step=[0.5 1]
+    trial = base + step*shift;
+    value = quality(bsxfun(@ge,s,trial),labels,target);
+    if value>best
+        best = value; cuts = trial;
+    end
+end
 end
 
 function counts = bins(m,T,Y,grid)

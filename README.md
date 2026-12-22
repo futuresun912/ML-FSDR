@@ -47,6 +47,20 @@ disp(nnz(groups.coefficients))
 
 The bundled MATLAB routines use [READER 3e5be64](https://github.com/futuresun912/READER/tree/3e5be64f8da5b03a658b6249e83c44c233819feb) and [MLSF 5f360d0](https://github.com/futuresun912/MLSF/tree/5f360d03d634f8e65d69be00be1d998a7fb346f8). READER's path setup was removed to isolate these functions in `private/`. No external checkout is needed. See the BibTeX entries below.
 
+### Fit a sequence of feature budgets
+
+~~~matlab
+[models,order] = FSDR_path(X,Y,[50 100 200 400],'reader_stable',U);
+[H,S,Z] = FSDR_predict(models{2},T);
+assert(isequal(Z,T(:,order(1:100))))
+~~~
+
+[FSDR_path](FSDR_path.m) shares one ranking for the same labeled and optional unlabeled training rows. It also shares the leading Cholesky blocks of nested ridge systems when the number of coefficients fits in sample space. Wide systems and the full input use the regular ridge solver. The cell array follows the requested order, including repeated budgets. The default penalty is 0.1 (optional sixth argument) and the cutoff is fixed at 0.5. For learned cutoffs, use `FSDR_fit` so that selection is repeated inside each calibration split. An optional third output from `FSDR_predict` gives the design before the intercept.
+
+On the five fixed Enron folds, [benchmark_path](tests/benchmark_path.m) compared four separate fits with a shared fit for each of `reader`, `reader_stable` and `mlsf`. All 1,082,472 binary decisions agreed. [Summed times](tests/path_timings.csv) for training and prediction were 213.68 s and 45.17 s (4.73×) on a shared machine. This comparison is specific to the four budgets above. It does not measure one-model latency.
+
+For multiple classifiers using the same outer-fold columns, see the companion [MLC_Matlab example](https://github.com/futuresun912/MLC_Matlab/blob/master/tests/benchmark_selection.m). Both repositories ship identical Enron input matrices.
+
 ## Options
 
 | Field | Default | Meaning |
@@ -56,13 +70,17 @@ The bundled MATLAB routines use [READER 3e5be64](https://github.com/futuresun912
 | `gamma` | 1 | Nonnegative shift of the generalized eigenproblem. A positive value is recommended. |
 | `beta` | 0.5 | MLSI label weight in [0,1] |
 | `lambda` | 0.1 | Positive ridge parameter. The intercept is penalized as in the original code. |
-| `threshold` | 0.5 | Scalar, per-label vector, or `'cv'` / `'holdout'` for training-only tuning |
+| `threshold` | 0.5 | Scalar, per-label vector, or `'cv'`, `'holdout'`, `'balanced'` or `'jointcv'` |
 | `unlabeled` | `[]` | Optional extra training rows of width D for READER only |
 | `optw` | KNN, k = 10, cosine | Graph options for LPP and HSL. The top-level default follows the original demo. When a custom struct omits k or WeightMode, the graph helper uses 5 or HeatKernel respectively. |
 
 **Optional calibration.** Setting `opts.threshold = 'cv'` triggers three inner folds with seed 17. Each inner fit recomputes the feature projection and ridge weights. The threshold maximizing pooled inner micro-F1 on the grid 0.50 to 0.05 by −0.025 is used after retraining on all training rows. Ties favor the higher threshold. Calibration adds training cost and can reduce exact match or Hamming accuracy. Constant training labels are always predicted at their observed value.
 
 **Joint holdout tuning.** Set `opts.threshold='holdout'` to reserve the first of the same three inner folds. The inner projection or column ranking is fitted once, without the reserved rows. Compare the supplied ridge penalty with 0.01, 0.1, 1 and 10 times the mean squared column norm of the training representation, omitting nonpositive or nonfinite candidates. Each candidate uses the same threshold grid as CV. Maximize the equally weighted mean of exact match, Hamming score, Macro-F1 and Micro-F1. Ties favor the earlier penalty and then the larger cutoff. Refit on all training rows. The model exposes `lambda` and `threshold`. Numeric thresholds and `'cv'` keep the supplied penalty.
+
+**Label-specific cutoffs.** `'balanced'` starts with the holdout grid. For each label, it scores changing just that cutoff under the same four metrics. It shrinks each change by m/(m+5), where m is the smaller validation class count. A half or full joint step is accepted only if it improves validation utility. Constant training labels retain their observed values.
+
+**Joint cross-validation.** `'jointcv'` repeats the holdout search on all three inner partitions. It averages the four-metric utility equally across folds at each scale and cutoff. Scales with invalid penalties in any fold are excluded. The final fit uses the arithmetic mean of the three penalties for the chosen scale. The original `'cv'` remains a fixed-penalty, Micro-F1-only option.
 
 ## Numerical choices
 
@@ -82,9 +100,32 @@ test_fsdr()
 calibrated = benchmark_fsdr('cv');
 ~~~
 
-The tests independently construct all eight full eigenproblems, compare ridge scores on dense and sparse inputs, exercise wide and singular systems and verify calibration, graph ties and metrics. The benchmark accepts a second argument naming a new CSV file. Its output columns are algorithm index, fold, seconds, exact match, Hamming score, Macro-F1, Micro-F1 and threshold. Prediction tensor axes are labels, examples and algorithms in the order below.
+The tests independently construct all eight full eigenproblems, compare ridge scores on dense and sparse inputs, exercise wide and singular systems and verify calibration, graph ties and metrics. The benchmark accepts a second argument naming a new CSV file. Its output columns are algorithm index, fold, seconds, exact match, Hamming score, Macro-F1, Micro-F1 and median threshold. The third and fourth outputs contain per-label thresholds and ridge penalties. Prediction tensor axes are labels, examples and algorithms in the order below.
 
-### Current Enron results
+### Choosing a calibration method
+
+~~~matlab
+[rows,H,cutoffs,penalties] = benchmark_fsdr('jointcv');
+balanced = benchmark_fsdr('selection_balanced');
+[elapsed,pred,orders] = benchmark_path();
+% Optional companion checkout, used only to read the six extra datasets
+results = benchmark_transfer('../MLC_Matlab');
+~~~
+
+The [Enron results](tests/calibration_results.csv) use the same five folds at dimension 50. The [additional results](tests/transfer_results.csv) cover Flags, Emotions, Image, CAL500, Yeast and Scene. Each uses min(50, floor(D/2)) dimensions and all available rows. Seed 73 determines the five outer folds, except for Image's predefined split. Each row averages the eight projections and folds within each dataset and then weights datasets equally. The `selection_` modes in the Enron CSV use the three selectors separately.
+
+| Panel | Calibration | Exact match | Hamming score | Macro-F1 | Micro-F1 |
+|---|---|---:|---:|---:|---:|
+| Enron | holdout | 0.10517 | 0.94030 | 0.15373 | 0.53776 |
+| Enron | balanced | 0.11017 | 0.94017 | 0.16112 | 0.53630 |
+| Enron | jointcv | 0.10913 | 0.94146 | 0.15165 | 0.53683 |
+| Six additional datasets | holdout | 0.22512 | 0.79687 | 0.52077 | 0.63467 |
+| Six additional datasets | balanced | 0.21838 | 0.78930 | 0.51734 | 0.62452 |
+| Six additional datasets | jointcv | 0.22847 | 0.79667 | 0.52273 | 0.63559 |
+
+The faster `holdout` uses one inner split. On the six additional datasets, `jointcv` improved three mean metrics and slightly reduced Hamming score. `balanced` improved Enron exact match and Macro-F1 relative to `holdout`, with lower averages on the six additional datasets. These are exploratory toolbox comparisons. Choose a mode using only training data for a new task. The original default cutoff of 0.5 is unchanged.
+
+### Earlier Enron benchmarks
 
 Run `benchmark_fsdr(mode)` for any of the five modes in [feature_results.csv](tests/feature_results.csv). Each mode uses all five fixed folds, dimension 50, and a fresh training fit. The first three rows average the same eight projections. The final three show individual selectors with `selection_holdout`. Use `selection` for the fixed-threshold selector controls.
 
